@@ -14,6 +14,7 @@ import torch
 from tqdm import tqdm
 
 from llm_judge import PHASE_TASK_TYPES, build_score_record
+from hf_eval_sync import EvalHFSyncer
 
 log = logging.getLogger("eval_common")
 
@@ -136,7 +137,8 @@ def run_clip_evaluation_loop(
     output_dir: str,
     tag: str,
     args,
-    logger=None
+    logger=None,
+    generate_batch_fn=None
 ) -> dict:
     """
     Generic execution loop for clip-level evaluation:
@@ -154,11 +156,18 @@ def run_clip_evaluation_loop(
         tag: Run tag identifier.
         args: Command-line arguments namespace.
         logger: Optional logger instance.
+        generate_batch_fn: Optional Callable(batch_records: list[dict]) -> list[str | None]
+            for batched inference when args.batch_size > 1.
     """
     _log = logger or log
     os.makedirs(output_dir, exist_ok=True)
     responses_path = os.path.join(output_dir, f"{tag}_responses.jsonl")
     scores_path = os.path.join(output_dir, f"{tag}_scores.jsonl")
+    syncer = EvalHFSyncer.from_args(args)
+    sync_paths = [responses_path] if args.mode == "inference" else [responses_path, scores_path]
+
+    if syncer.enabled:
+        syncer.restore_files(output_dir, [f"{tag}_responses.jsonl", f"{tag}_scores.jsonl"])
 
     if args.mode == "inference":
         processed_ids = get_processed_ids(responses_path, "record_id", "question_type")
@@ -168,91 +177,131 @@ def run_clip_evaluation_loop(
         _log.info(f"Resuming clip-level evaluation: {len(processed_ids)} questions already scored.")
 
     n_ok = n_skip = n_error = 0
+    batch_size = max(1, int(getattr(args, "batch_size", 1) or 1))
+    use_batch = generate_batch_fn is not None and batch_size > 1
+
+    def _record_result(record: dict, model_response: str | None, resp_f, score_f, pbar) -> bool:
+        nonlocal n_ok, n_error
+        record_id = record["record_id"]
+        qtype = record["question_type"]
+        task_category = record["task_category"]
+        reward_type = record["reward_type"]
+        question_text = record["question_text"]
+
+        if model_response is None:
+            n_error += 1
+            return False
+
+        # Write raw model response
+        write_jsonl(resp_f, {
+            "record_id": record_id,
+            "task_category": task_category,
+            "question_type": qtype,
+            "reward_type": reward_type,
+            "correct_answer": record["correct_answer"],
+            "question_text": question_text,
+            "reference_reasoning": record.get("reference_reasoning", ""),
+            "reference_description": record.get("reference_description", ""),
+            "model_response": model_response
+        })
+
+        # Execute scoring if judge is active
+        if args.mode != "inference" and score_f is not None:
+            pbar.set_postfix_str(f"Judge {record_id}", refresh=True)
+            try:
+                if reward_type == "llm_judge" or task_category == "visual_description":
+                    score_info = judge.score_description(
+                        reference_description=record.get("reference_description") or record.get("reference_reasoning", ""),
+                        model_response=model_response
+                    )
+                elif task_category == "phase" or qtype in PHASE_TASK_TYPES:
+                    score_info = judge.score_phase_task(
+                        question_type=qtype,
+                        model_response=model_response,
+                        correct_answer=record["correct_answer"]
+                    )
+                else:
+                    score_info = judge.score_mcq(
+                        model_response=model_response,
+                        correct_answer=record["correct_answer"]
+                    )
+
+                score_record = build_score_record(
+                    resp_id=record_id,
+                    task_category=task_category,
+                    question_type=qtype,
+                    reward_type=reward_type,
+                    correct_answer=record["correct_answer"],
+                    score_info=score_info,
+                )
+                write_jsonl(score_f, score_record)
+                n_ok += 1
+                return True
+            except Exception as e:
+                _log.error(f"Error scoring clip {record_id} ({qtype}): {e}\n{traceback.format_exc()}")
+                n_error += 1
+                return False
+        else:
+            n_ok += 1
+            return True
 
     resp_f = open(responses_path, "a", encoding="utf-8")
     score_f = open(scores_path, "a", encoding="utf-8") if args.mode != "inference" else None
 
     try:
-        pbar = tqdm(records, desc=f"Clip Eval [{tag}]", leave=True, dynamic_ncols=True)
-        for record in pbar:
-            record_id = record["record_id"]
-            video_path = record["video_path"]
-            qtype = record["question_type"]
-            task_category = record["task_category"]
-            reward_type = record["reward_type"]
+        if use_batch:
+            pending_records = []
+            for record in records:
+                if (record["record_id"], record["question_type"]) in processed_ids:
+                    n_skip += 1
+                else:
+                    pending_records.append(record)
+            if n_skip:
+                _log.info(f"Skipping {n_skip} already-processed clip records; {len(pending_records)} remaining (batch_size={batch_size}).")
 
-            if (record_id, qtype) in processed_ids:
-                n_skip += 1
-                continue
+            total_batches = (len(pending_records) + batch_size - 1) // batch_size
+            pbar = tqdm(range(0, len(pending_records), batch_size), total=total_batches, desc=f"Clip Eval [{tag}] bs={batch_size}", leave=True, dynamic_ncols=True)
+            for start in pbar:
+                chunk = pending_records[start : start + batch_size]
+                ids_str = ",".join(r["record_id"] for r in chunk)
+                pbar.set_postfix_str(f"Gen {ids_str}", refresh=True)
+                responses = generate_batch_fn(chunk)
+                n_written = 0
+                for rec, resp in zip(chunk, responses):
+                    if _record_result(rec, resp, resp_f, score_f, pbar):
+                        n_written += 1
+                if n_written > 0:
+                    syncer.sync_files(sync_paths, step_inc=n_written)
+                pbar.set_postfix(ok=n_ok, skip=n_skip, err=n_error)
+        else:
+            pbar = tqdm(records, desc=f"Clip Eval [{tag}]", leave=True, dynamic_ncols=True)
+            for record in pbar:
+                record_id = record["record_id"]
+                video_path = record["video_path"]
+                qtype = record["question_type"]
 
-            question_text = record["question_text"]
+                if (record_id, qtype) in processed_ids:
+                    n_skip += 1
+                    continue
 
-            pbar.set_postfix_str(f"Gen {record_id}", refresh=True)
-            model_response = generate_fn(
-                video_path=video_path,
-                question_text=question_text,
-                log_id=f"clip/{record_id}"
-            )
+                question_text = record["question_text"]
 
-            if model_response is None:
-                n_error += 1
-                continue
+                pbar.set_postfix_str(f"Gen {record_id}", refresh=True)
+                model_response = generate_fn(
+                    video_path=video_path,
+                    question_text=question_text,
+                    log_id=f"clip/{record_id}"
+                )
 
-            # Write raw model response
-            write_jsonl(resp_f, {
-                "record_id": record_id,
-                "task_category": task_category,
-                "question_type": qtype,
-                "reward_type": reward_type,
-                "correct_answer": record["correct_answer"],
-                "question_text": question_text,
-                "reference_reasoning": record.get("reference_reasoning", ""),
-                "reference_description": record.get("reference_description", ""),
-                "model_response": model_response
-            })
-
-            # Execute scoring if judge is active
-            if args.mode != "inference" and score_f is not None:
-                pbar.set_postfix_str(f"Judge {record_id}", refresh=True)
-                try:
-                    if reward_type == "llm_judge" or task_category == "visual_description":
-                        score_info = judge.score_description(
-                            reference_description=record.get("reference_description") or record.get("reference_reasoning", ""),
-                            model_response=model_response
-                        )
-                    elif task_category == "phase" or qtype in PHASE_TASK_TYPES:
-                        score_info = judge.score_phase_task(
-                            question_type=qtype,
-                            model_response=model_response,
-                            correct_answer=record["correct_answer"]
-                        )
-                    else:
-                        score_info = judge.score_mcq(
-                            model_response=model_response,
-                            correct_answer=record["correct_answer"]
-                        )
-
-                    score_record = build_score_record(
-                        resp_id=record_id,
-                        task_category=task_category,
-                        question_type=qtype,
-                        reward_type=reward_type,
-                        correct_answer=record["correct_answer"],
-                        score_info=score_info,
-                    )
-                    write_jsonl(score_f, score_record)
-                    n_ok += 1
-                except Exception as e:
-                    _log.error(f"Error scoring clip {record_id} ({qtype}): {e}\n{traceback.format_exc()}")
-                    n_error += 1
-            else:
-                n_ok += 1
-
-            pbar.set_postfix(ok=n_ok, skip=n_skip, err=n_error)
+                wrote = _record_result(record, model_response, resp_f, score_f, pbar)
+                if wrote:
+                    syncer.sync_files(sync_paths, step_inc=1)
+                pbar.set_postfix(ok=n_ok, skip=n_skip, err=n_error)
     finally:
         resp_f.close()
         if score_f is not None:
             score_f.close()
+        syncer.sync_files(sync_paths, force=True)
 
     if args.mode == "inference":
         _log.info("Inference-only mode run completed. Output is recorded offline.")
@@ -295,6 +344,7 @@ def run_clip_evaluation_loop(
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=4)
 
+    syncer.sync_files(sync_paths + [summary_path], force=True)
     return summary
 
 
@@ -317,6 +367,11 @@ def run_full_video_evaluation_loop(
     os.makedirs(output_dir, exist_ok=True)
     responses_path = os.path.join(output_dir, f"{tag}_responses.jsonl")
     scores_path = os.path.join(output_dir, f"{tag}_scores.jsonl")
+    syncer = EvalHFSyncer.from_args(args)
+    sync_paths = [responses_path] if args.mode == "inference" else [responses_path, scores_path]
+
+    if syncer.enabled:
+        syncer.restore_files(output_dir, [f"{tag}_responses.jsonl", f"{tag}_scores.jsonl"])
 
     if args.mode == "inference":
         processed_ids = get_processed_ids(responses_path, "record_id", "task_type")
@@ -374,17 +429,20 @@ def run_full_video_evaluation_loop(
                                 **score_info
                             })
                             n_ok += 1
+                            syncer.sync_files(sync_paths, step_inc=1)
                         except Exception as e:
                             _log.error(f"Error scoring narration for {record_id}: {e}\n{traceback.format_exc()}")
                             n_error += 1
                     else:
                         n_ok += 1
+                        syncer.sync_files(sync_paths, step_inc=1)
 
             pbar.set_postfix(ok=n_ok, skip=n_skip, err=n_error)
     finally:
         resp_f.close()
         if score_f is not None:
             score_f.close()
+        syncer.sync_files(sync_paths, force=True)
 
     if args.mode == "inference":
         _log.info("Inference-only mode run completed. Output is recorded offline.")
@@ -430,4 +488,5 @@ def run_full_video_evaluation_loop(
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=4)
 
+    syncer.sync_files(sync_paths + [summary_path], force=True)
     return summary

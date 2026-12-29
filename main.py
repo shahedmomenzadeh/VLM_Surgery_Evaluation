@@ -106,6 +106,18 @@ def parse_args():
                         help="Number of times to retry judge API calls on failure.")
     
     # Operational parameters
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="Clip-level inference batch size (supported by Qwen3-VL; defaults to 1).")
+    parser.add_argument("--hf-output-repo", type=str, default=None,
+                        help="Optional HF dataset repo ID for periodic evaluation output upload & auto-resume.")
+    parser.add_argument("--hf-output-subdir", type=str, default="",
+                        help="Optional subdirectory inside --hf-output-repo for uploaded files.")
+    parser.add_argument("--hf-upload-interval", type=int, default=25,
+                        help="Upload outputs to --hf-output-repo every N processed records (default: 25).")
+    parser.add_argument("--no-hf-auto-resume", dest="hf_auto_resume", action="store_false", default=True,
+                        help="Disable restoring existing JSONL files from --hf-output-repo before resuming.")
+    parser.add_argument("--hf-public", dest="hf_private", action="store_false", default=True,
+                        help="Create --hf-output-repo as public instead of private.")
     parser.add_argument("--num-workers", type=int, default=3,
                         help="Number of concurrent workers for judge evaluation (default: 3).")
     parser.add_argument("--dry-run", action="store_true",
