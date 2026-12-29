@@ -118,6 +118,8 @@ def parse_args():
                         help="Disable restoring existing JSONL files from --hf-output-repo before resuming.")
     parser.add_argument("--hf-public", dest="hf_private", action="store_false", default=True,
                         help="Create --hf-output-repo as public instead of private.")
+    parser.add_argument("--cleanup-hf-cache", action="store_true", default=False,
+                        help="Delete this model's cached Hugging Face weights from HF_HOME/HF_HUB_CACHE after inference finishes (useful on storage-constrained Kaggle sessions).")
     parser.add_argument("--num-workers", type=int, default=3,
                         help="Number of concurrent workers for judge evaluation (default: 3).")
     parser.add_argument("--dry-run", action="store_true",

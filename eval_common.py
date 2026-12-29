@@ -8,6 +8,7 @@
 import os
 import gc
 import json
+import shutil
 import logging
 import traceback
 import torch
@@ -44,6 +45,72 @@ def flush_memory(*objs) -> None:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     log.info(f"VRAM after flush — {vram_stats()}")
+
+
+def cleanup_model_hf_cache(model_id: str, logger=None) -> int:
+    """Deletes only this model's cached HF Hub weights/locks (safe for parallel multi-GPU runs).
+
+    Returns total bytes freed. Never deletes local model directories or dataset caches.
+    """
+    _log = logger or log
+    if not model_id or os.path.exists(model_id):
+        return 0
+
+    repo_dir = f"models--{model_id.strip('/').replace('/', '--')}"
+    candidates: list[str] = []
+    if os.environ.get("HF_HUB_CACHE"):
+        candidates.append(os.environ["HF_HUB_CACHE"])
+    if os.environ.get("HF_HOME"):
+        candidates.append(os.path.join(os.environ["HF_HOME"], "hub"))
+    candidates.append(os.path.expanduser("~/.cache/huggingface/hub"))
+
+    seen: set[str] = set()
+    hub_dirs: list[str] = []
+    for d in candidates:
+        norm = os.path.abspath(d)
+        if norm not in seen:
+            seen.add(norm)
+            hub_dirs.append(norm)
+
+    def _dir_size(path: str) -> int:
+        total = 0
+        if os.path.isfile(path) or os.path.islink(path):
+            try:
+                return os.path.getsize(path)
+            except OSError:
+                return 0
+        for root, _, files in os.walk(path):
+            for name in files:
+                fp = os.path.join(root, name)
+                try:
+                    total += os.lstat(fp).st_size
+                except OSError:
+                    continue
+        return total
+
+    freed = 0
+    removed: list[str] = []
+    for hub_dir in hub_dirs:
+        for target in (
+            os.path.join(hub_dir, repo_dir),
+            os.path.join(hub_dir, ".locks", repo_dir),
+        ):
+            if os.path.exists(target):
+                freed += _dir_size(target)
+                try:
+                    shutil.rmtree(target)
+                    removed.append(target)
+                except OSError as exc:
+                    _log.warning(f"Could not remove HF cache path '{target}': {exc}")
+
+    if removed:
+        _log.info(
+            f"Cleaned HF model cache for '{model_id}': freed {freed / (1024 ** 3):.2f} GB "
+            f"({len(removed)} path(s))."
+        )
+    else:
+        _log.info(f"No HF cache entries found to clean for '{model_id}'.")
+    return freed
 
 
 def first_device(model: torch.nn.Module) -> torch.device:

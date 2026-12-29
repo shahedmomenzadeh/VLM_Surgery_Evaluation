@@ -13,6 +13,7 @@ from qwen_vl_utils import process_vision_info
 from eval_common import (
     vram_stats,
     flush_memory,
+    cleanup_model_hf_cache,
     first_device,
     move_inputs_to_device,
     probe_total_frames,
@@ -497,4 +498,6 @@ def run(args, records: dict, judge) -> dict:
             log.warning("No full-video records loaded.")
 
     flush_memory(model, processor)
+    if getattr(args, "cleanup_hf_cache", False):
+        cleanup_model_hf_cache(args.model_id, logger=log)
     return summaries
