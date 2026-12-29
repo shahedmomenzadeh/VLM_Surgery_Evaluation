@@ -33,6 +33,11 @@ def _cached_probe_total_frames(video_path: str) -> int | None:
     return _frame_count_cache[video_path]
 
 
+def _align_even_frames(n: int) -> int:
+    """Floor-align frame count to an even multiple of qwen_vl_utils FRAME_FACTOR=2."""
+    return max(2, (int(n) // 2) * 2)
+
+
 def _clean_response_text(text: str) -> str:
     cleaned = re.sub(r"<think>.*?(?:</think>|$)", "", text, flags=re.DOTALL)
     if "</think>" in cleaned:
@@ -115,7 +120,7 @@ def build_batch_inputs(
             if probed_total and probed_total > 0
             else max_frames
         )
-        effective_frames = max(2, effective_frames)
+        effective_frames = _align_even_frames(effective_frames)
 
         messages = _build_message(video_path, question_text, effective_frames, max_pixels, min_pixels)
         texts.append(
@@ -161,20 +166,25 @@ def run_qwen3vl_generation(
     """Runs single-item generation with progressive frame-count retry on OOM or short-video errors."""
     model_response = None
 
-    effective_max = max_frames
+    effective_max = _align_even_frames(max_frames)
     probed_total = _cached_probe_total_frames(video_path)
     if probed_total and probed_total > 0 and max_frames > probed_total:
+        capped = _align_even_frames(probed_total)
         log.info(
             f"{log_id} — Video has {probed_total} total frames, fewer than requested "
-            f"{max_frames}. Capping nframes to {probed_total} for this clip only."
+            f"{max_frames}. Capping nframes to {capped} (even-aligned) for this clip only."
         )
-        effective_max = probed_total
+        effective_max = capped
 
     retry_frames = []
     f = effective_max
     while f >= 2:
-        retry_frames.append(f)
-        f = f // 2
+        ef = _align_even_frames(f)
+        if not retry_frames or retry_frames[-1] != ef:
+            retry_frames.append(ef)
+        if ef <= 2:
+            break
+        f = ef // 2
     if not retry_frames:
         retry_frames = [2]
 
